@@ -50,6 +50,9 @@ def run(store_dir: Path, out_dir: Path, full: bool = False, limit: int | None = 
         prices_df, stats = prices.update_prices(store, codes, full=full)
         prices.save_store(prices_df, store_dir / "prices.parquet")
     prices_df = prices_df[prices_df["code"].isin(codes)]
+    log.info("取得結果: %s", {k: (v if not isinstance(v, list) else len(v)) for k, v in stats.items()})
+    if prices_df.empty:
+        raise SystemExit("株価データがありません。取得元（yfinance）の状態を確認してください")
 
     # 3. 指標と最新スナップショット
     ind = indicators.compute(prices_df)

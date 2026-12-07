@@ -41,6 +41,10 @@ def save_store(df: pd.DataFrame, path: Path) -> None:
 def _download_chunk(tickers: list[str], start: date) -> pd.DataFrame:
     import yfinance as yf
 
+    try:
+        yf.set_tz_cache_location("/tmp/py-yfinance-cache")
+    except Exception:  # noqa: BLE001
+        pass
     for attempt in range(1, config.MAX_RETRIES + 1):
         try:
             raw = yf.download(
@@ -53,6 +57,7 @@ def _download_chunk(tickers: list[str], start: date) -> pd.DataFrame:
                 threads=True,
                 progress=False,
             )
+            log.info("  %d 銘柄要求 → 受信 %s", len(tickers), getattr(raw, "shape", None))
             return _tidy(raw, tickers)
         except Exception as e:  # noqa: BLE001
             wait = 10 * attempt
@@ -122,6 +127,7 @@ def update_prices(store: pd.DataFrame, codes: list[str], full: bool = False) -> 
 
     new = pd.concat([f for f in fetched if not f.empty], ignore_index=True) if fetched else pd.DataFrame(columns=COLUMNS)
     if new.empty:
+        log.error("株価を1件も取得できませんでした（失敗 %d 銘柄）", len(stats["failed"]))
         return store, stats
     stats["fetched"] = int(new["code"].nunique())
 
