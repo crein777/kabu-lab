@@ -82,3 +82,23 @@ def test_parse_jpx_list():
     df = universe.parse_jpx_list(raw)
     assert list(df["code"]) == ["7203", "462A", "6840"]
     assert universe.to_ticker("462A") == "462A.T"
+
+
+def test_morning(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from kabulab import morning
+
+    px = _synthetic()
+    last = px["date"].max()
+    hist, today = px[px["date"] < last], px[px["date"] == last].copy()
+    today["volume"] = (today["volume"] * 0.3).astype(int)  # 場中の途中経過
+    store = tmp_path / "data"
+    prices.save_store(hist, store / "prices.parquet")
+    uni = pd.DataFrame({"code": px["code"].unique(), "name": "テスト", "market": "グロース", "sector33": "-", "size": "-"})
+    now = datetime.combine(last.date(), datetime.min.time()).replace(hour=10, tzinfo=timezone(timedelta(hours=9)))
+    s = morning.run(store, tmp_path / "m", today_df=today, now=now, uni=uni)
+    assert s["status"] == "ok"
+    assert 0.1 < s["session_fraction"] < 0.2
+    m = pd.read_csv(tmp_path / "m" / "morning.csv", dtype={"code": str})
+    assert {"chart", "stop_atr", "vs_sma25"} <= set(m.columns)
+    assert (tmp_path / "m" / "morning.json").exists()

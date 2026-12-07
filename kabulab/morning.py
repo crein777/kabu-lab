@@ -1,0 +1,153 @@
+"""場中（朝）の候補探し：全銘柄の当日の値動きを取得し、前日までの日足とつないでチャートの状態を判定する。
+
+使い方:
+    python -m kabulab.morning --store data --out out_morning
+
+前日までの株価は store/prices.parquet（毎晩の処理が更新）を使い、当日分だけ yfinance から取る。
+当日の足は途中経過（Yahoo の約20分遅れ）。出来高は経過時間で1日分に換算して倍率を出す。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+from datetime import datetime, time as dtime, timedelta, timezone
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from . import charts, config, indicators, prices, screens, universe
+
+log = logging.getLogger("kabulab.morning")
+JST = timezone(timedelta(hours=9))
+
+# 当日の取得対象：前日終値がこの範囲の銘柄（いつもの価格帯の少し外側まで）
+PREFILTER_MIN, PREFILTER_MAX = 70, 1400
+DATA_DELAY_MIN = 20  # Yahoo の遅延（分）
+
+
+def session_fraction(now: datetime) -> float:
+    """当日の取引時間（9:00-11:30, 12:30-15:30 = 330分）のうち、データ時点までに経過した割合。"""
+    t = (now - timedelta(minutes=DATA_DELAY_MIN)).time()
+    def mins(a: dtime, b: dtime) -> float:
+        return max(0.0, (datetime.combine(now.date(), b) - datetime.combine(now.date(), a)).total_seconds() / 60)
+    am = mins(dtime(9, 0), min(t, dtime(11, 30))) if t > dtime(9, 0) else 0
+    pm = mins(dtime(12, 30), min(t, dtime(15, 30))) if t > dtime(12, 30) else 0
+    return float(np.clip((am + pm) / 330, 0.02, 1.0))
+
+
+def run(store_dir: Path, out_dir: Path, today_df: pd.DataFrame | None = None,
+        now: datetime | None = None, uni: pd.DataFrame | None = None,
+        prev_snapshot: Path | None = None) -> dict:
+    now = now or datetime.now(JST)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    hist = prices.load_store(store_dir / "prices.parquet")
+    if uni is None:
+        uni = pd.read_csv(store_dir / "universe.csv", dtype=str)
+    if hist.empty:
+        raise SystemExit("蓄積データがありません（毎晩の処理を先に実行してください）")
+
+    last_close = hist.sort_values("date").groupby("code").tail(1).set_index("code")["close"]
+    target = sorted(last_close[(last_close >= PREFILTER_MIN) & (last_close <= PREFILTER_MAX)].index)
+    target = [c for c in target if c in set(uni["code"])]
+    log.info("当日分を取得: %d 銘柄", len(target))
+
+    if today_df is None:
+        got, stats = prices.update_prices(hist[hist["code"].isin(target)], target)
+        today_df = got[got["date"] > hist["date"].max()]
+    else:
+        stats = {}
+    if today_df.empty:
+        summary = {"status": "no_today_data", "generated_at": now.isoformat(timespec="seconds"),
+                   "message": "当日の株価がまだありません（寄り前・休場日・取得元の遅れ）"}
+        (out_dir / "morning.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1))
+        log.warning(summary["message"])
+        return summary
+
+    today = today_df["date"].max()
+    frac = session_fraction(now) if today.date() == now.date() else 1.0
+    combined = pd.concat([hist[hist["code"].isin(today_df["code"].unique())], today_df], ignore_index=True)
+    combined = combined.drop_duplicates(["code", "date"], keep="last")
+    ind = indicators.compute(combined)
+    snap = indicators.latest(ind)
+    snap = snap[snap["date"] == today]
+
+    # 出来高は経過時間で1日分に換算
+    snap["vol_ratio_raw"] = snap["vol_ratio"]
+    snap["vol_ratio"] = snap["vol_ratio"] / frac
+    snap["turnover_est"] = snap["turnover"] / frac
+
+    snap = snap.merge(uni, on="code", how="left")
+    snap["margin_flag"] = np.nan
+    if prev_snapshot and Path(prev_snapshot).exists():
+        prev = pd.read_csv(prev_snapshot, dtype={"code": str})
+        snap = snap.drop(columns="margin_flag").merge(prev[["code", "margin_flag", "screens"]].rename(
+            columns={"screens": "prev_screens"}), on="code", how="left")
+    else:
+        snap["prev_screens"] = np.nan
+    snap = screens.apply(snap)
+
+    focus = snap[snap["close"].between(config.FOCUS_PRICE_MIN, config.FOCUS_PRICE_MAX)
+                 & (snap["turnover"] >= config.MIN_AVG_TURNOVER * frac)].copy()
+    focus["stop_atr"] = (focus["close"] - 1.5 * focus["atr14"]).round()
+    focus["vs_sma25"] = ((focus["close"] / focus["sma25"] - 1) * 100).round(1)
+    focus["chart"] = focus.apply(_chart_text, axis=1)
+    # 並び：上昇率の高い順（いつもの見方）。別に型の点数順も出す
+    gainers = focus.sort_values("chg1d", ascending=False).head(50)
+    cols = ["code", "name", "market", "close", "chg1d", "gap_pct", "turnover", "turnover_est", "vol_ratio",
+            "vs_sma25", "dev75", "rsi14", "atr14", "stop_atr", "high20_prev", "high250_prev", "perfect_order",
+            "chart", "screens", "prev_screens", "warnings", "margin_flag", "score"]
+    cols = [c for c in cols if c in gainers.columns]
+    out = gainers[cols].copy()
+    num = out.select_dtypes("number").columns
+    out[num] = out[num].round(2)
+    out.to_csv(out_dir / "morning.csv", index=False)
+
+    made = charts.draw(ind, out["code"].head(20).tolist(), out_dir / "charts")
+    summary = {
+        "status": "ok",
+        "generated_at": now.isoformat(timespec="seconds"),
+        "data_date": today.date().isoformat(),
+        "session_fraction": round(frac, 3),
+        "note": f"株価は約{DATA_DELAY_MIN}分遅れ。出来高倍率は経過時間で1日分に換算",
+        "fetched": stats.get("fetched"), "failed": len(stats.get("failed", [])) if stats else 0,
+        "top": out.head(20).replace({np.nan: None}).to_dict(orient="records"),
+        "charts": made,
+    }
+    (out_dir / "morning.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1, default=str))
+    log.info("完了: %s（経過 %.0f%%）候補 %d、チャート %d", today.date(), frac * 100, len(out), len(made))
+    return summary
+
+
+def _chart_text(r: pd.Series) -> str:
+    parts = []
+    if pd.notna(r.get("sma25")):
+        parts.append(f"25日線{(r['close'] / r['sma25'] - 1) * 100:+.0f}%")
+    if pd.notna(r.get("sma75")) and r["close"] < r["sma75"]:
+        parts.append("75日線の下")
+    if pd.notna(r.get("high250_prev")) and r["close"] > r["high250_prev"]:
+        parts.append("52週高値更新")
+    elif pd.notna(r.get("high20_prev")) and r["close"] > r["high20_prev"]:
+        parts.append("20日高値ブレイク")
+    if bool(r.get("perfect_order")):
+        parts.append("パーフェクトオーダー")
+    if pd.notna(r.get("upper_wick")) and r["upper_wick"] >= 0.6:
+        parts.append("長い上ヒゲ")
+    if pd.isna(r.get("sma25")):
+        parts.append("履歴が短い（新規上場など）")
+    return "・".join(parts)
+
+
+def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument("--store", default="data")
+    p.add_argument("--out", default="out_morning")
+    p.add_argument("--prev-snapshot", default=None, help="前夜の snapshot.csv（信用規制の印と前日の型）")
+    a = p.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    run(Path(a.store), Path(a.out), prev_snapshot=Path(a.prev_snapshot) if a.prev_snapshot else None)
+
+
+if __name__ == "__main__":
+    main()
