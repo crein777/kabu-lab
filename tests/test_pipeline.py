@@ -1,0 +1,84 @@
+"""ネットワークなしで、合成の株価データで処理全体が動くことを確かめる。
+
+    python -m pytest -q tests
+"""
+from __future__ import annotations
+
+import json
+
+import numpy as np
+import pandas as pd
+
+from kabulab import prices, run, universe
+
+
+def _synthetic(n_codes: int = 30, n_days: int = 400, seed: int = 0) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    dates = pd.bdate_range(end=pd.Timestamp.today().normalize(), periods=n_days)
+    rows = []
+    for i in range(n_codes):
+        code = f"{1300 + i}"
+        p = rng.uniform(150, 900)
+        for j, d in enumerate(dates):
+            drift = 0.004 if i % 3 == 0 else 0.0
+            p *= 1 + rng.normal(drift, 0.02)
+            o = p * (1 + rng.normal(0, 0.005))
+            h = max(o, p) * (1 + abs(rng.normal(0, 0.01)))
+            l = min(o, p) * (1 - abs(rng.normal(0, 0.01)))
+            v = int(rng.uniform(1e5, 5e5) * (6 if (i % 5 == 0 and j == n_days - 1) else 1))
+            rows.append((d, code, o, h, l, p, v))
+    # 最終日に強いブレイクを1銘柄に作る
+    df = pd.DataFrame(rows, columns=prices.COLUMNS)
+    last = df["date"].max()
+    m = (df["code"] == "1300") & (df["date"] == last)
+    df.loc[m, ["open", "high", "low", "close", "volume"]] = [
+        df.loc[m, "close"].values[0], df["high"].max() * 1.02, df.loc[m, "close"].values[0], df["high"].max() * 1.01, 3_000_000
+    ]
+    return df
+
+
+def test_run_end_to_end(tmp_path):
+    px = _synthetic()
+    uni = pd.DataFrame({"code": px["code"].unique(), "name": "テスト", "market": "グロース", "sector33": "-", "size": "-"})
+    mflags = pd.DataFrame({"code": ["1301"], "margin_flag": ["規制"]})
+    s = run.run(tmp_path / "data", tmp_path / "out", prices_df=px, uni=uni, margin_df=mflags)
+    snap = pd.read_csv(tmp_path / "out" / "snapshot.csv", dtype={"code": str})
+    assert len(snap) == 30
+    assert snap["sma25"].notna().all()
+    assert "1300" in set(pd.read_csv(tmp_path / "out" / "candidates.csv", dtype={"code": str})["code"])
+    assert snap.loc[snap["code"] == "1301", "margin_flag"].iloc[0] == "規制"
+    summary = json.loads((tmp_path / "out" / "summary.json").read_text())
+    assert summary["with_prices"] == 30
+    assert (tmp_path / "out" / "REPORT.md").exists()
+    assert len(list((tmp_path / "out" / "charts").glob("*.png"))) >= 1
+    assert (tmp_path / "data" / "candidates_history.parquet").exists()
+
+
+def test_store_roundtrip_and_tidy(tmp_path):
+    px = _synthetic(3, 50)
+    prices.save_store(px, tmp_path / "p.parquet")
+    back = prices.load_store(tmp_path / "p.parquet")
+    assert len(back) == len(px)
+    # yfinance の多段列の形を模した変換
+    t = px[px["code"] == "1300"].set_index("date")[["open", "high", "low", "close", "volume"]]
+    t.columns = ["Open", "High", "Low", "Close", "Volume"]
+    t.index.name = "Date"
+    raw = pd.concat({"1300.T": t}, axis=1)
+    tidy = prices._tidy(raw, ["1300.T", "9999.T"])
+    assert set(tidy["code"]) == {"1300"}
+
+
+def test_parse_jpx_list():
+    raw = pd.DataFrame(
+        {
+            "日付": ["20261130"] * 4,
+            "コード": ["7203", "462A", "1305", "6840"],
+            "銘柄名": ["トヨタ", "ファンディーノ", "ETF", "ＡＫＩＢＡ"],
+            "市場・商品区分": ["プライム（内国株式）", "グロース（内国株式）", "ETF・ETN", "スタンダード（内国株式）"],
+            "33業種区分": ["輸送用機器", "証券", "-", "電気機器"],
+            "規模区分": ["TOPIX Core30", "-", "-", "-"],
+        }
+    )
+    df = universe.parse_jpx_list(raw)
+    assert list(df["code"]) == ["7203", "462A", "6840"]
+    assert universe.to_ticker("462A") == "462A.T"
