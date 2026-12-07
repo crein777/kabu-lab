@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import re
 import logging
 from pathlib import Path
 
@@ -12,9 +13,24 @@ from . import config
 
 log = logging.getLogger(__name__)
 
-JPX_LIST_URL = (
-    "https://www.jpx.co.jp/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xls"
-)
+JPX_PAGE_URL = "https://www.jpx.co.jp/markets/statistics-equities/misc/01.html"
+JPX_FALLBACK_URLS = [
+    "https://www.jpx.co.jp/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xlsx",
+    "https://www.jpx.co.jp/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xls",
+]
+UA = {"User-Agent": "kabu-lab/0.1"}
+
+
+def _list_urls() -> list[str]:
+    """JPX のページからダウンロードファイルの URL を探す（拡張子やパスが変わっても追従する）。"""
+    urls = []
+    try:
+        html = requests.get(JPX_PAGE_URL, timeout=30, headers=UA).text
+        for href in re.findall(r'href="([^"]*data_j\.xlsx?)"', html):
+            urls.append(href if href.startswith("http") else "https://www.jpx.co.jp" + href)
+    except Exception as e:  # noqa: BLE001
+        log.warning("JPX のページを読めませんでした: %s", e)
+    return urls + [u for u in JPX_FALLBACK_URLS if u not in urls]
 
 
 def fetch_universe(cache_path: Path) -> pd.DataFrame:
@@ -23,8 +39,14 @@ def fetch_universe(cache_path: Path) -> pd.DataFrame:
     列: code, name, market, sector33, size
     """
     try:
-        res = requests.get(JPX_LIST_URL, timeout=60, headers={"User-Agent": "kabu-lab/0.1"})
-        res.raise_for_status()
+        res = None
+        for url in _list_urls():
+            r = requests.get(url, timeout=60, headers=UA)
+            if r.ok:
+                res = r
+                break
+        if res is None:
+            raise RuntimeError("JPX 銘柄一覧のファイルが見つかりません")
         raw = pd.read_excel(io.BytesIO(res.content), dtype=str)
         df = parse_jpx_list(raw)
         cache_path.parent.mkdir(parents=True, exist_ok=True)
