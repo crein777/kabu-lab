@@ -55,6 +55,7 @@ def run(store_dir: Path, out_dir: Path, full: bool = False, limit: int | None = 
         raise SystemExit("株価データがありません。取得元（yfinance）の状態を確認してください")
 
     # 3. 指標と最新スナップショット
+    prices_df = prices_df.assign(date=pd.to_datetime(prices_df["date"]))
     ind = indicators.compute(prices_df)
     snap = indicators.latest(ind)
 

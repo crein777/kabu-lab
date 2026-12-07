@@ -38,7 +38,7 @@ def save_store(df: pd.DataFrame, path: Path) -> None:
     df.to_parquet(path, index=False, compression="zstd")
 
 
-def _download_chunk(tickers: list[str], start: date) -> pd.DataFrame:
+def _download_chunk(tickers: list[str], start: date, threads: bool | int = 8) -> pd.DataFrame:
     import yfinance as yf
 
     try:
@@ -54,7 +54,7 @@ def _download_chunk(tickers: list[str], start: date) -> pd.DataFrame:
                 group_by="ticker",
                 auto_adjust=False,
                 actions=False,
-                threads=True,
+                threads=threads,
                 progress=False,
             )
             log.info("  %d 銘柄要求 → 受信 %s", len(tickers), getattr(raw, "shape", None))
@@ -125,10 +125,25 @@ def update_prices(store: pd.DataFrame, codes: list[str], full: bool = False) -> 
             fetched.append(df)
             time.sleep(config.CHUNK_SLEEP)
 
+    # 取りこぼした銘柄を、並列なしでもう一度だけ取る
+    if stats["failed"]:
+        retry = stats["failed"]
+        log.info("取りこぼし %d 銘柄を再取得", len(retry))
+        stats["failed"] = []
+        for i in range(0, len(retry), 20):
+            chunk = retry[i : i + 20]
+            start = inc_start if chunk[0] in old_codes else full_start
+            df = _download_chunk([to_ticker(c) for c in chunk], start, threads=False)
+            got = set(df["code"].unique()) if not df.empty else set()
+            stats["failed"].extend(sorted(set(chunk) - got))
+            fetched.append(df)
+            time.sleep(config.CHUNK_SLEEP)
+
     new = pd.concat([f for f in fetched if not f.empty], ignore_index=True) if fetched else pd.DataFrame(columns=COLUMNS)
     if new.empty:
         log.error("株価を1件も取得できませんでした（失敗 %d 銘柄）", len(stats["failed"]))
         return store, stats
+    new["date"] = pd.to_datetime(new["date"])
     stats["fetched"] = int(new["code"].nunique())
 
     # 分割・訂正の検出：重なった期間で終値がずれていたら、その銘柄は全期間を取り直す
@@ -150,6 +165,9 @@ def update_prices(store: pd.DataFrame, codes: list[str], full: bool = False) -> 
                 new = pd.concat([new[~new["code"].isin(got)], redo_df], ignore_index=True)
                 stats["refetched_full"] = sorted(got)
 
-    merged = pd.concat([store, new], ignore_index=True)
-    merged = merged.drop_duplicates(["code", "date"], keep="last")
+    merged = pd.concat([store, new], ignore_index=True) if not store.empty else new
+    merged["date"] = pd.to_datetime(merged["date"])
+    for c in ["open", "high", "low", "close", "volume"]:
+        merged[c] = pd.to_numeric(merged[c], errors="coerce")
+    merged = merged.dropna(subset=["close"]).drop_duplicates(["code", "date"], keep="last")
     return merged[COLUMNS], stats
