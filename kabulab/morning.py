@@ -93,11 +93,12 @@ def run(store_dir: Path, out_dir: Path, today_df: pd.DataFrame | None = None,
     focus["stop_atr"] = (focus["close"] - 1.5 * focus["atr14"]).round()
     focus["vs_sma25"] = ((focus["close"] / focus["sma25"] - 1) * 100).round(1)
     focus["chart"] = focus.apply(_chart_text, axis=1)
+    focus["pick_score"] = _pick_score(focus)
     # 並び：上昇率の高い順（いつもの見方）。別に型の点数順も出す
     gainers = focus.sort_values("chg1d", ascending=False).head(50)
     cols = ["code", "name", "market", "close", "chg1d", "gap_pct", "turnover", "turnover_est", "vol_ratio",
             "vs_sma25", "dev75", "rsi14", "atr14", "stop_atr", "high20_prev", "high250_prev", "perfect_order",
-            "chart", "screens", "prev_screens", "warnings", "margin_flag", "score"]
+            "chart", "screens", "prev_screens", "warnings", "margin_flag", "score", "pick_score"]
     cols = [c for c in cols if c in gainers.columns]
     out = gainers[cols].copy()
     num = out.select_dtypes("number").columns
@@ -113,11 +114,29 @@ def run(store_dir: Path, out_dir: Path, today_df: pd.DataFrame | None = None,
         "note": f"株価は約{DATA_DELAY_MIN}分遅れ。出来高倍率は経過時間で1日分に換算",
         "fetched": stats.get("fetched"), "failed": len(stats.get("failed", [])) if stats else 0,
         "top": out.head(20).replace({np.nan: None}).to_dict(orient="records"),
+        "picks": out.sort_values("pick_score", ascending=False).head(10)["code"].tolist(),
         "charts": made,
     }
     (out_dir / "morning.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1, default=str))
     log.info("完了: %s（経過 %.0f%%）候補 %d、チャート %d", today.date(), frac * 100, len(out), len(made))
     return summary
+
+
+def _pick_score(f: pd.DataFrame) -> pd.Series:
+    """チャートの形の目安点（上昇率ランキングの中での並べ替え用。重みは振り返りで調整する）。"""
+    s = pd.Series(0.0, index=f.index)
+    s += f["perfect_order"].fillna(False).astype(int) * 3
+    s += (f["close"] > f["high20_prev"]).fillna(False).astype(int) * 3
+    s += (f["close"] > f["high250_prev"]).fillna(False).astype(int) * 2
+    s += np.clip(np.log2(f["vol_ratio"].clip(lower=0.1)), -2, 4).fillna(0)
+    s += np.clip(np.log10(f["turnover"].clip(lower=1) / 1e8), -1, 1.5).fillna(0) * 2  # 売買代金1億円を基準
+    s += f["prev_screens"].notna().astype(int) * 2 if "prev_screens" in f else 0
+    s -= (f["close"] < f["sma75"]).fillna(False).astype(int) * 3
+    s -= (f["vs_sma25"] >= 25).fillna(False).astype(int) * 3
+    s -= (f["upper_wick"] >= 0.6).fillna(False).astype(int) * 2
+    s -= (f["chg1d"] >= 25).fillna(False).astype(int) * 2
+    s -= f["margin_flag"].notna().astype(int) * 3 if "margin_flag" in f else 0
+    return s.round(1)
 
 
 def _chart_text(r: pd.Series) -> str:
