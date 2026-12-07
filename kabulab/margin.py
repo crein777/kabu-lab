@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import logging
+import re
 
 import pandas as pd
 import requests
@@ -15,23 +16,30 @@ URLS = {
 }
 
 
+CODE_RE = re.compile(r"^[0-9][0-9A-Z]{3}$")
+
+
 def _codes_from_tables(html: str) -> list[tuple[str, str]]:
     out = []
     try:
         tables = pd.read_html(io.StringIO(html))
-    except ValueError:
-        return out
+    except Exception:  # noqa: BLE001
+        tables = []
+    log.info("  表 %d 個: %s", len(tables), [list(map(str, t.columns))[:4] for t in tables][:5])
     for t in tables:
-        cols = [str(c) for c in t.columns]
-        code_col = next((c for c in cols if "コード" in c), None)
-        if code_col is None:
-            continue
-        name_col = next((c for c in cols if "銘柄" in c), None)
-        for _, row in t.iterrows():
-            code = str(row[code_col]).strip().split(".")[0]
-            if len(code) == 4:
-                out.append((code, str(row[name_col]) if name_col else ""))
-    return out
+        # 列名に「コード」が無くても、値が銘柄コードの形の列を探す
+        for col in t.columns:
+            vals = t[col].astype(str).str.strip().str.split(".").str[0]
+            if len(vals) and vals.map(lambda x: bool(CODE_RE.match(x))).mean() >= 0.5:
+                for v in vals:
+                    if CODE_RE.match(v):
+                        out.append((v, ""))
+                break
+    if not out:
+        # 表として読めないときは HTML から直接拾う
+        for v in re.findall(r"<td[^>]*>\s*([0-9][0-9A-Z]{3})\s*</td>", html):
+            out.append((v, ""))
+    return sorted(set(out))
 
 
 def fetch_margin_flags() -> pd.DataFrame:
