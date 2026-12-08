@@ -117,6 +117,18 @@ def run(store_dir: Path, out_dir: Path, full: bool = False, limit: int | None = 
         }
     (out_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1, default=str))
     (out_dir / "REPORT.md").write_text(render_report(summary), encoding="utf-8")
+
+    # 9. 型ごとのバックテスト（失敗しても夜の処理は止めない）
+    try:
+        from . import backtest
+
+        table, meta = backtest.run_backtest(ind)
+        table.to_csv(out_dir / "backtest.csv", index=False)
+        (out_dir / "backtest.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1))
+        (out_dir / "BACKTEST.md").write_text(backtest.render(table, meta), encoding="utf-8")
+        log.info("バックテスト: %s", meta)
+    except Exception as e:  # noqa: BLE001
+        log.warning("バックテストに失敗（夜の処理は続行）: %s", e)
     log.info("完了: %s 時点 %d 銘柄、候補 %d、チャート %d", data_date, summary["with_prices"], len(cand), len(made))
     return summary
 

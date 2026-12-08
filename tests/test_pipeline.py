@@ -102,3 +102,53 @@ def test_morning(tmp_path):
     m = pd.read_csv(tmp_path / "m" / "morning.csv", dtype={"code": str})
     assert {"chart", "stop_atr", "vs_sma25"} <= set(m.columns)
     assert (tmp_path / "m" / "morning.json").exists()
+
+
+def test_backtest_runs():
+    from kabulab import backtest, indicators
+
+    df = _synthetic(n_codes=20, n_days=300)
+    ind = indicators.compute(df)
+    table, meta = backtest.run_backtest(ind)
+    assert meta["trading_days"] > 200
+    base = table[(table["型"] == "全銘柄（流動性あり）") & (table["価格帯"] == "全価格帯") & (table["期間"] == "全期間")]
+    assert base["件数"].iloc[0] > 1000
+    assert "翌日終値_勝率%" in table.columns
+    md = backtest.render(table, meta)
+    assert "型ごとのバックテスト" in md
+
+
+def test_review_with_intraday(tmp_path):
+    from datetime import date
+
+    from kabulab import review
+
+    j = tmp_path / "journal" / "judgments"
+    j.mkdir(parents=True)
+    (j / "2026-12-08.csv").write_text(
+        "date,code,name,judgment,price,stop\n"
+        "2026-12-08,4375,セーフィー,買い候補,670,640\n"
+        "2026-12-08,4288,アズジェント,見送り,642,568\n", encoding="utf-8")
+    ts = pd.date_range("2026-12-08 09:00", "2026-12-08 15:25", freq="5min")
+    bars = []
+    for code, base, dip in (("4375", 660, 650), ("4288", 640, 520)):
+        for k, t in enumerate(ts):
+            low = dip if t.strftime("%H:%M") == "10:30" else base - 5
+            bars.append((t, code, base + 10, low, base + (k % 3)))
+    intraday = pd.DataFrame(bars, columns=["ts", "code", "high", "low", "close"])
+    daily = pd.DataFrame({
+        "date": pd.to_datetime(["2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"] * 2),
+        "code": ["4375"] * 4 + ["4288"] * 4,
+        "open": 1.0, "high": 1.0, "low": 1.0, "volume": 1,
+        "close": [668, 680, 690, 700, 602, 590, 580, 570],
+    })
+    res = review.build(tmp_path / "journal", daily, intraday=intraday, fetch=False, today=date(2026, 12, 9))
+    s = res.set_index("code")
+    assert not bool(s.at["4375", "stop_hit"])
+    assert bool(s.at["4288", "stop_hit"]) and s.at["4288", "stop_hit_time"] == "10:30"
+    assert abs(s.at["4375", "ret_1d"] - (680 / 670 - 1) * 100) < 0.01
+    assert pd.isna(s.at["4375", "ret_5d"])
+    summ = review.summarize(res)
+    assert set(summ["判定"]) >= {"買い候補", "見送り", "全体"}
+    md = review.render(res, summ, "2026-12-08")
+    assert "割れ 10:30" in md
