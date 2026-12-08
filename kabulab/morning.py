@@ -105,7 +105,10 @@ def run(store_dir: Path, out_dir: Path, today_df: pd.DataFrame | None = None,
     out[num] = out[num].round(2)
     out.to_csv(out_dir / "morning.csv", index=False)
 
-    made = charts.draw(ind, out["code"].head(20).tolist(), out_dir / "charts")
+    picks = out.sort_values("pick_score", ascending=False).head(10)["code"].tolist()
+    # チャートは値上がり率の上位20に加え、形で選んだ picks（上位20の外にあることがある）にも作る
+    chart_codes = list(dict.fromkeys(out["code"].head(20).tolist() + picks))
+    made = charts.draw(ind, chart_codes, out_dir / "charts")
     summary = {
         "status": "ok",
         "generated_at": now.isoformat(timespec="seconds"),
@@ -114,7 +117,7 @@ def run(store_dir: Path, out_dir: Path, today_df: pd.DataFrame | None = None,
         "note": f"株価は約{DATA_DELAY_MIN}分遅れ。出来高倍率は経過時間で1日分に換算",
         "fetched": stats.get("fetched"), "failed": len(stats.get("failed", [])) if stats else 0,
         "top": out.head(20).replace({np.nan: None}).to_dict(orient="records"),
-        "picks": out.sort_values("pick_score", ascending=False).head(10)["code"].tolist(),
+        "picks": picks,
         "charts": made,
     }
     (out_dir / "morning.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1, default=str))
