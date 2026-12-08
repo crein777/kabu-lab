@@ -187,7 +187,9 @@ def build(journal: Path, daily: pd.DataFrame, intraday: pd.DataFrame | None = No
     for c in OUT_COLS:
         if c not in res:
             res[c] = np.nan
-    res = res[OUT_COLS].sort_values(["date", "judgment", "code"], ascending=[False, True, True])
+    order = {k: i for i, k in enumerate(JUDGMENTS)}
+    res = res[OUT_COLS].assign(_o=res["judgment"].map(order).fillna(len(order)))
+    res = res.sort_values(["date", "_o", "code"], ascending=[False, True, True]).drop(columns="_o")
     num = res.select_dtypes("number").columns
     res[num] = res[num].round(2)
     return res.reset_index(drop=True)
