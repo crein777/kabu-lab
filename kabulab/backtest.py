@@ -78,6 +78,7 @@ NEED = ["date", "code", "open", "high", "low", "close", "avg_turnover20", "high2
 
 
 def run_backtest(ind: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+    full = ind
     ind = signals(add_forward(ind[[c for c in NEED if c in ind.columns]]))
     valid = ind[ind["entry_open"].notna() & (ind["entry_open"] > 0)]
     days = np.sort(valid["date"].unique())
@@ -104,7 +105,63 @@ def run_backtest(ind: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
         "recent_from": str(pd.Timestamp(recent_from).date()) if recent_from is not None else None,
         "codes": int(valid["code"].nunique()),
     }
+    try:
+        meta["dip"] = dip_table(full)
+    except Exception as e:  # noqa: BLE001
+        log.warning("急落銘柄の集計に失敗: %s", e)
     return table, meta
+
+
+def dip_table(ind: pd.DataFrame, recent_days: int = RECENT_DAYS) -> list[dict]:
+    """急落銘柄（当日-6%以下）を下落日の終値で買った場合の成績を、条件ごとに出す。
+
+    朝の「値下がり銘柄（反発狙い）」の判定の根拠。売りは翌日寄り付き・翌日終値・3日後・5日後の終値。
+    同じ日に集中しやすい（全面安の日など）ので、日ごとに平均してからの平均（日別平均）も付ける。
+    """
+    cols = [c for c in NEED + ["chg20d", "gap_pct"] if c in ind.columns]
+    x = ind[cols].sort_values(["code", "date"]).copy()
+    g = x.groupby("code", sort=False)
+    x["o1"] = (g["open"].shift(-1) / x["close"] - 1) * 100
+    for h in (1, 3, 5):
+        x[f"c{h}"] = (g["close"].shift(-h) / x["close"] - 1) * 100
+    x["prev_chg20"] = ((1 + x["chg20d"] / 100) / (1 + x["chg1d"] / 100) - 1) * 100
+    liquid = x["avg_turnover20"] >= config.MIN_AVG_TURNOVER
+    x["mkt"] = x["date"].map(x[liquid].groupby("date")["chg1d"].median())
+    u = x[liquid & x["close"].between(config.FOCUS_PRICE_MIN, config.FOCUS_PRICE_MAX) & x["c5"].notna()]
+    days = np.sort(u["date"].unique())
+    if not len(days):
+        return []
+    recent_from = days[-recent_days] if len(days) > recent_days else days[0]
+    d = u[(u["chg1d"] <= -6)]
+    mid = d["chg1d"] > -15
+    calm = d["mkt"] > -1.5
+    ok = mid & (d["prev_chg20"] < 30) & (d["vol_ratio"] < 5)
+    groups = [
+        ("基準：全銘柄（その日の終値で買う）", pd.Series(True, index=u.index), u),
+        ("急落 -6%以下 すべて", pd.Series(True, index=d.index), d),
+        ("-6〜-15%", mid, d),
+        ("-15%以下（ストップ安近辺）", ~mid, d),
+        ("全面安の日（市場の中央値-1.5%以下）", ~calm, d),
+        ("市場は平穏で個別だけ下落", calm, d),
+        ("直前20日で+30%以上の急騰の後", d["prev_chg20"] >= 30, d),
+        ("出来高5倍以上", d["vol_ratio"] >= 5, d),
+        ("安値から戻した（下ヒゲ0.4以上）", d["lower_wick"] >= 0.4, d),
+        ("良い形（-6〜-15%・急騰後でない・出来高5倍未満）", ok, d),
+        ("　うち全面安の日", ok & ~calm, d),
+        ("　うち平穏な日（材料の確認が必須）", ok & calm, d),
+    ]
+    rows = []
+    for name, mask, base in groups:
+        for period, pmask in (("全期間", True), (f"直近{recent_days}日", base["date"] >= recent_from)):
+            r = base[mask & pmask]
+            row = {"条件": name, "期間": period, "件数": int(len(r)), "日数": int(r["date"].nunique())}
+            for k, lab in (("o1", "翌朝寄り"), ("c1", "翌日"), ("c3", "3日後"), ("c5", "5日後")):
+                v = r[k].dropna()
+                row[f"{lab}_平均%"] = round(v.mean(), 2) if len(v) else np.nan
+                row[f"{lab}_勝率%"] = round((v > 0).mean() * 100, 1) if len(v) else np.nan
+            row["5日後_日別平均%"] = round(r.groupby("date")["c5"].mean().mean(), 2) if len(r) else np.nan
+            rows.append(row)
+    return rows
 
 
 def render(table: pd.DataFrame, meta: dict) -> str:
@@ -131,6 +188,21 @@ def render(table: pd.DataFrame, meta: dict) -> str:
                 f"{g('3日後終値_勝率%')} | {g('3日後終値_平均%', '{:+.2f}%')} | {g('5日後終値_勝率%')} | "
                 f"{g('5日後終値_平均%', '{:+.2f}%')} | {g('翌日_損益比', '{:.2f}')} | {g('翌日ギャップ平均%', '{:+.2f}%')} |")
         lines.append("")
+    dip = meta.get("dip") or []
+    if dip:
+        lines += ["## 急落銘柄（値下がり率上位）を下落日の終値で買った場合（100〜1000円）", "",
+                  "朝の「値下がり銘柄（反発狙い）」の判定の根拠。日別平均は、同じ日に集中した影響を除いた値です。", ""]
+        for period in dict.fromkeys(r["期間"] for r in dip):
+            lines += [f"### {period}", "",
+                      "| 条件 | 件数 | 日数 | 翌朝寄り | 翌日 | 3日後 | 5日後 | 5日後勝率 | 5日後の日別平均 |",
+                      "|---|---|---|---|---|---|---|---|---|"]
+            for r in (r for r in dip if r["期間"] == period):
+                def f(k, fmt="{:+.2f}%"):
+                    v = r.get(k)
+                    return "" if v is None or pd.isna(v) else fmt.format(v)
+                lines.append(f"| {r['条件']} | {r['件数']} | {r['日数']} | {f('翌朝寄り_平均%')} | {f('翌日_平均%')} | "
+                             f"{f('3日後_平均%')} | {f('5日後_平均%')} | {f('5日後_勝率%', '{:.1f}%')} | {f('5日後_日別平均%')} |")
+            lines.append("")
     lines += ["「全銘柄（流動性あり）」は比較の基準です。型の成績がこれを上回っていれば、型に意味があると言えます。",
               "件数が少ない（目安100件未満）型の数字は、偶然の影響が大きいので参考程度に見てください。", ""]
     return "\n".join(lines)

@@ -152,3 +152,34 @@ def test_review_with_intraday(tmp_path):
     assert set(summ["判定"]) >= {"買い候補", "見送り", "全体"}
     md = review.render(res, summ, "2026-12-08")
     assert "割れ 10:30" in md
+
+
+def test_morning_losers_and_dip_backtest(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    from kabulab import backtest, indicators, morning
+
+    px = _synthetic(30, 300, seed=1)
+    last = px["date"].max()
+    hist, today = px[px["date"] < last].copy(), px[px["date"] == last].copy()
+    # 1銘柄を当日 -9% に（売買代金の条件を満たすよう出来高も十分に）
+    m = today["code"] == "1302"
+    prev = hist[hist["code"] == "1302"]["close"].iloc[-1]
+    today.loc[m, ["open", "high", "low", "close"]] = [prev * 0.97, prev * 0.98, prev * 0.88, prev * 0.91]
+    hist["volume"] = hist["volume"] * 5
+    today["volume"] = today["volume"] * 5
+    (tmp_path / "data").mkdir()
+    prices.save_store(hist, tmp_path / "data" / "prices.parquet")
+    uni = pd.DataFrame({"code": px["code"].unique(), "name": "テスト", "market": "グロース"})
+    now = datetime.combine(last.date(), datetime.min.time(), timezone(timedelta(hours=9))) + timedelta(hours=15, minutes=50)
+    s = morning.run(tmp_path / "data", tmp_path / "out", today_df=today, now=now, uni=uni)
+    assert "market_median_chg" in s and "rebound_picks" in s
+    lo = pd.read_csv(tmp_path / "out" / "morning_losers.csv", dtype={"code": str})
+    assert (lo["chg1d"] <= morning.LOSER_MAX_CHG).all()
+    if "1302" in set(lo["code"]):
+        r = lo[lo["code"] == "1302"].iloc[0]
+        assert "下落率-6〜-15%" in r["rebound_notes"] and r["stop_rebound"] < r["close"]
+
+    table, meta = backtest.run_backtest(indicators.compute(px))
+    assert isinstance(meta.get("dip"), list) and meta["dip"][0]["条件"].startswith("基準")
+    assert "急落銘柄" in backtest.render(table, meta)

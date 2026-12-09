@@ -22,6 +22,9 @@ from . import charts, config, indicators, prices, screens, universe
 log = logging.getLogger("kabulab.morning")
 JST = timezone(timedelta(hours=9))
 
+# 値下がり銘柄（反発狙い）の対象：当日の下落率がこれ以下
+LOSER_MAX_CHG = -4.0
+
 # 当日の取得対象：前日終値がこの範囲の銘柄（いつもの価格帯の少し外側まで）
 PREFILTER_MIN, PREFILTER_MAX = 70, 1400
 DATA_DELAY_MIN = 20  # Yahoo の遅延（分）
@@ -108,6 +111,18 @@ def run(store_dir: Path, out_dir: Path, today_df: pd.DataFrame | None = None,
     picks = out.sort_values("pick_score", ascending=False).head(10)["code"].tolist()
     # チャートは値上がり率の上位20に加え、形で選んだ picks（上位20の外にあることがある）にも作る
     chart_codes = list(dict.fromkeys(out["code"].head(20).tolist() + picks))
+    # 値下がり銘柄（一時的な下げの反発狙い）
+    mkt_med = float(snap.loc[snap["avg_turnover20"] >= config.MIN_AVG_TURNOVER, "chg1d"].median())
+    losers = _losers(focus, mkt_med)
+    lcols = ["code", "name", "market", "close", "chg1d", "gap_pct", "low", "turnover_est", "vol_ratio",
+             "vs_sma25", "dev25", "rsi14", "atr14", "stop_rebound", "prev_chg20", "chart", "warnings",
+             "margin_flag", "rebound_notes", "rebound_score"]
+    lout = losers[[c for c in lcols if c in losers.columns]].copy()
+    lnum = lout.select_dtypes("number").columns
+    lout[lnum] = lout[lnum].round(2)
+    lout.to_csv(out_dir / "morning_losers.csv", index=False)
+    rebound_picks = lout.sort_values("rebound_score", ascending=False).head(8)["code"].tolist()
+    chart_codes = list(dict.fromkeys(chart_codes + lout["code"].head(10).tolist() + rebound_picks))
     made = charts.draw(ind, chart_codes, out_dir / "charts")
     summary = {
         "status": "ok",
@@ -118,11 +133,54 @@ def run(store_dir: Path, out_dir: Path, today_df: pd.DataFrame | None = None,
         "fetched": stats.get("fetched"), "failed": len(stats.get("failed", [])) if stats else 0,
         "top": out.head(20).replace({np.nan: None}).to_dict(orient="records"),
         "picks": picks,
+        "market_median_chg": round(mkt_med, 2),
+        "market_selloff": bool(mkt_med <= -1.5),
+        "losers": lout.head(20).replace({np.nan: None}).to_dict(orient="records"),
+        "rebound_picks": rebound_picks,
         "charts": made,
     }
     (out_dir / "morning.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1, default=str))
     log.info("完了: %s（経過 %.0f%%）候補 %d、チャート %d", today.date(), frac * 100, len(out), len(made))
     return summary
+
+
+def _losers(focus: pd.DataFrame, mkt_med: float) -> pd.DataFrame:
+    """値下がり銘柄に、一時的な下げかどうかの目安（バックテスト BACKTEST.md の「急落銘柄」の結果にもとづく）を付ける。
+
+    過去の成績（2024/10〜2026/12、下落日の終値で買った場合）:
+      - 市場全体が大きく下げた日（全面安）の急落は、数日で戻ることが多い
+      - -15%以下（ストップ安近辺）、直前20日で+30%以上の急騰の後、出来高5倍以上は、続落しやすい
+      - 市場が平穏な日に個別だけが下げたものは、平均では戻らない（材料の確認が必須）
+    """
+    f = focus[focus["chg1d"] <= LOSER_MAX_CHG].copy()
+    if f.empty:
+        return f.assign(prev_chg20=np.nan, stop_rebound=np.nan, rebound_notes="", rebound_score=0.0)
+    f["prev_chg20"] = ((1 + f["chg20d"] / 100) / (1 + f["chg1d"] / 100) - 1) * 100
+    prev_close = f["close"] / (1 + f["chg1d"] / 100)
+    # 損切りの目安：当日安値の少し下（安値を割ったら下げ止まりの読みが外れたと見る）
+    f["stop_rebound"] = (f["low"] - 0.3 * f["atr14"]).round()
+    selloff = mkt_med <= -1.5
+    rules = [
+        (pd.Series(selloff, index=f.index), "全面安の日（市場全体の下げ）", 3),
+        (f["chg1d"].between(-15, -6, inclusive="right"), "下落率-6〜-15%", 2),
+        (f["chg1d"] <= -15, "ストップ安近辺（続落しやすい）", -4),
+        (f["prev_chg20"] >= 30, "急騰の後の反落（続落しやすい）", -3),
+        (f["vol_ratio"] >= 5, "出来高5倍以上（材料の可能性）", -2),
+        (f["lower_wick"] >= 0.4, "安値から戻している（下ヒゲ）", 1),
+        ((f["rsi14"] <= 30) | (f["dev25"] <= -15), "売られすぎ", 1),
+        (prev_close < f["sma75"], "前日から75日線の下", 0),
+        (f["margin_flag"].notna() if "margin_flag" in f else pd.Series(False, index=f.index), "信用規制あり", -3),
+    ]
+    score = pd.Series(0.0, index=f.index)
+    notes = pd.Series([[] for _ in range(len(f))], index=f.index)
+    for mask, text, pt in rules:
+        mask = mask.fillna(False).astype(bool)
+        score += mask.astype(int) * pt
+        for i in f.index[mask]:
+            notes.at[i] = notes.at[i] + [text]
+    f["rebound_score"] = score
+    f["rebound_notes"] = notes.map(lambda x: "・".join(x))
+    return f.sort_values("chg1d")
 
 
 def _pick_score(f: pd.DataFrame) -> pd.Series:

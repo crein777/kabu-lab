@@ -3,7 +3,7 @@
 朝の分析（Claude）が journal/judgments/YYYY-MM-DD.csv に判定を保存し、ここで成績を計算する。
 
 判定ファイルの列:
-    date, code, name, judgment（買い候補/様子見/見送り）, price（判定時の株価）, stop（損切りの目安）
+    date, code, name, judgment（買い候補/様子見/見送り、値下がり銘柄は反発候補/反発様子見/反発見送り）, price（判定時の株価）, stop（損切りの目安）
 
 計算する項目（1判定1行）:
     - 5分足（yfinance は直近約60日まで）：エントリー時刻以降の高値・安値・終値、
@@ -30,7 +30,7 @@ log = logging.getLogger("kabulab.review")
 
 ENTRY_TIME = "09:40"          # 判定を出す時刻。これ以降の値動きで答え合わせする
 INTRADAY_MAX_AGE_DAYS = 55    # yfinance の5分足が取れる範囲（約60日）より少し短く
-JUDGMENTS = ["買い候補", "様子見", "見送り"]
+JUDGMENTS = ["買い候補", "様子見", "見送り", "反発候補", "反発様子見", "反発見送り"]
 HORIZONS = (1, 3, 5)
 
 INTRADAY_COLS = ["high_after", "low_after", "close_day", "stop_hit", "stop_hit_time",
