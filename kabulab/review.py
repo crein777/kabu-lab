@@ -443,7 +443,7 @@ def main() -> None:
     p.add_argument("--day", default=None, help="詳しく表示する日（省略時は最新の判定日）")
     p.add_argument("--no-fetch", action="store_true")
     p.add_argument("--codes", default="", help="四本値を出す銘柄コード（カンマ区切り。例: 4375,6535）")
-    p.add_argument("--quote-day", default=None, help="指数と四本値の日（省略時は今日）")
+    p.add_argument("--quote-day", default=None, help="指数と四本値の日（省略時はデータのある直近の日）")
     a = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -455,17 +455,22 @@ def main() -> None:
     day = a.day or (res["date"].max() if not res.empty else None)
 
     now = datetime.now()
-    qday = a.quote_day or now.date().isoformat()
     codes = parse_codes(a.codes)
     mk = qt = None
-    provisional = qday == now.date().isoformat() and now.strftime("%H:%M") < FINAL_AFTER
+    qday = a.quote_day
+    provisional = False
     if not a.no_fetch:
-        qd = date.fromisoformat(qday)
+        qd = date.fromisoformat(qday) if qday else now.date()
         try:
             dq = fetch_daily([t for _, t, _ in INDEXES] + [to_ticker(c) for c in codes], qd - timedelta(days=10), qd)
         except Exception as e:  # noqa: BLE001
             log.warning("指数・指定銘柄の日足の取得に失敗: %s", e)
             dq = pd.DataFrame(columns=["ticker", "date", "open", "high", "low", "close"])
+        if not qday:
+            # 指定が無ければ、データのある直近の日（休場日に動いたときは前の営業日）
+            qday = dq["date"].max() if not dq.empty else qd.isoformat()
+            qd = date.fromisoformat(qday)
+        provisional = qday == now.date().isoformat() and now.strftime("%H:%M") < FINAL_AFTER
         bars = None
         try:
             bars = fetch_intraday(codes + ["^N225"], qd, qd) if codes else fetch_intraday(["^N225"], qd, qd)
