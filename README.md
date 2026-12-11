@@ -19,7 +19,8 @@ GitHub Actions を動かして保存します（データの再配布を避け�
 - 候補のローソク足チャート（PNG、陽線=赤・陰線=青、移動平均・出来高つき）
 - 候補の履歴を蓄積
 - 型ごとのバックテスト（翌日寄り付きで買い、翌日・3日後・5日後の終値で売った場合の勝率と平均）
-- 朝の判定の答え合わせ（`kabulab.review`：5分足で判定時刻以降の高値・安値・終値と損切り到達、日足で数日後の騰落）
+- 朝の判定の答え合わせ（`kabulab.review`：5分足で判定時刻以降の高値・安値と損切り到達、当日終値は日足（大引け込み）、日足で数日後の騰落）
+- 引け後の振り返り用の数字（`kabulab.review --codes`）：指定銘柄の当日の四本値と高値・安値の時刻、日経平均の終値、TOPIX・東証グロース250の騰落率（連動ETF 1306・2516 で代用）
 
 ## 出力（out/）
 
@@ -32,6 +33,7 @@ GitHub Actions を動かして保存します（データの再配布を避け�
 | `charts/*.png` | 候補のチャート |
 | `BACKTEST.md` / `backtest.csv` | 型ごとのバックテスト |
 | `REVIEW.md` / `review_summary.csv` | 朝の判定の答え合わせ（`kabulab.review` の出力） |
+| `review_market.csv` / `review_quotes.csv` | 指数と指定銘柄の当日の値（REVIEW.md の先頭にも載る） |
 
 朝の分析では `snapshot.csv` の前日までの水準（25日線・20日高値・ATR など）と、
 当日の現在値を比べて使います。
@@ -42,7 +44,7 @@ GitHub Actions を動かして保存します（データの再配布を避け�
 pip install -r requirements.txt
 python -m kabulab.run --store data --out out --limit 50   # 試験（50銘柄）
 python -m kabulab.run --store data --out out              # 全銘柄
-python -m kabulab.review --journal journal --store data --out out  # 答え合わせ
+python -m kabulab.review --journal journal --store data --out out --codes 4375  # 答え合わせ＋指数と指定銘柄の四本値
 python -m pytest -q tests                                 # 合成データでのテスト
 ```
 

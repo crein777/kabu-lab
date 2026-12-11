@@ -154,6 +154,61 @@ def test_review_with_intraday(tmp_path):
     assert "割れ 10:30" in md
 
 
+def test_review_quotes_and_market():
+    from kabulab import review
+
+    assert review.parse_codes("4375, 6535 ,abc 4375.T 130A") == ["4375", "6535", "130A"]
+    daily = pd.DataFrame({
+        "ticker": ["4375.T", "4375.T", "^N225", "^N225", "1306.T", "1306.T"],
+        "date": ["2026-12-10", "2026-12-11"] * 3,
+        "open": [674, 652, 59722, 58816, 410.7, 399.5],
+        "high": [677, 661, 60446, 58869, 412.3, 402.0],
+        "low": [663, 645, 59214, 57559, 406.8, 396.8],
+        "close": [672, 649, 59814.04, np.nan, 409.8, 396.9],
+    })
+    ts = pd.date_range("2026-12-11 09:00", "2026-12-11 15:25", freq="5min")
+    bars = pd.DataFrame({"ts": list(ts) * 2, "code": ["4375"] * len(ts) + ["^N225"] * len(ts),
+                         "high": [650.0] * len(ts) + [57600.0] * len(ts),
+                         "low": [648.0] * len(ts) + [57560.0] * len(ts),
+                         "close": [647.0] * len(ts) + [57595.53] * len(ts)})
+    bars.loc[3, "high"] = 661.0   # 09:15 に高値
+    bars.loc[10, "low"] = 645.0   # 09:50 に安値
+    qt = review.quotes(["4375", "9999"], "2026-12-11", daily, bars)
+    r = qt.set_index("code").loc["4375"]
+    assert (r["open"], r["high"], r["low"], r["close"]) == (652, 661, 645, 649)  # 終値は日足（大引け込み）
+    assert abs(r["chg"] - (649 / 672 - 1) * 100) < 1e-9
+    assert r["high_time"] == "09:15" and r["low_time"] == "09:50"
+    assert pd.isna(qt.set_index("code").loc["9999", "close"])
+    mk = review.market("2026-12-11", daily, bars).set_index("name")
+    assert mk.at["日経平均", "close"] == 57595.53 and mk.at["日経平均", "close_src"] == "5分足 15:25"
+    assert abs(mk.at["TOPIX", "chg"] - (396.9 / 409.8 - 1) * 100) < 1e-9
+    assert pd.isna(mk.at["東証グロース250", "chg"])
+    md = review.render(pd.DataFrame(columns=review.OUT_COLS), pd.DataFrame(), None, mk.reset_index(), qt, "2026-12-11")
+    assert "## 指数（2026-12-11）" in md and "連動ETF 1306 の騰落率" in md
+    assert "57,595.53（15:25時点。大引けの値ではない）" in md
+    assert "| 4375 | 652 | 661 | 645 | 649 | -3.4% | 09:15 | 09:50 |" in md
+    assert "| 9999 | 取得できず |" in md
+
+
+def test_review_daily_close_replaces_5min_close(tmp_path):
+    from datetime import date
+
+    from kabulab import review
+
+    j = tmp_path / "journal" / "judgments"
+    j.mkdir(parents=True)
+    (j / "2026-12-11.csv").write_text("date,code,name,judgment,price,stop\n2026-12-11,4375,セーフィー,買い候補,650,630\n",
+                                      encoding="utf-8")
+    ts = pd.date_range("2026-12-11 09:00", "2026-12-11 15:20", freq="5min")
+    intraday = pd.DataFrame({"ts": ts, "code": "4375", "high": 655.0, "low": 646.0, "close": 647.0})
+    day_bars = pd.DataFrame({"ticker": ["4375.T"], "date": ["2026-12-11"], "open": [652], "high": [661],
+                             "low": [645], "close": [649.0]})
+    res = review.build(tmp_path / "journal", pd.DataFrame(columns=prices.COLUMNS), intraday=intraday,
+                       fetch=False, today=date(2026, 12, 11), day_bars=day_bars)
+    r = res.iloc[0]
+    assert r["close_day"] == 649 and abs(r["ret_close"] - (649 / 650 - 1) * 100) < 0.01
+
+
 def test_morning_losers_and_dip_backtest(tmp_path):
     from datetime import datetime, timedelta, timezone
 
