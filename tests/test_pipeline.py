@@ -185,6 +185,7 @@ def test_review_quotes_and_market():
     assert pd.isna(mk.at["東証グロース250", "chg"])
     md = review.render(pd.DataFrame(columns=review.OUT_COLS), pd.DataFrame(), None, mk.reset_index(), qt, "2026-12-11")
     assert "## 指数（2026-12-11）" in md and "連動ETF 1306 の騰落率" in md
+    assert "57,595.53（15:25時点。大引けの値ではない）" in md
     assert "| 4375 | 652 | 661 | 645 | 649 | -3.4% | 09:15 | 09:50 |" in md
     assert "| 9999 | 取得できず |" in md
 

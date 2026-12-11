@@ -382,7 +382,9 @@ def render_market(mk: pd.DataFrame | None, qt: pd.DataFrame | None, day: str | N
         lines += [f"## 指数（{day}）{note}", "", "| 指数 | 終値 | 前日比 | 出どころ |", "|---|---|---|---|"]
         for r in mk.itertuples(index=False):
             close = f(r.close, "{:,.2f}") if r.how == "指数" else "—"
-            src = r.how if r.how != "指数" else f"{r.ticker}（{r.close_src}）" if r.close_src else r.ticker
+            if close and close != "—" and str(r.close_src).startswith("5分足"):
+                close += f"（{str(r.close_src).removeprefix('5分足 ')}時点。大引けの値ではない）"
+            src = r.how if r.how != "指数" else r.ticker
             lines.append(f"| {r.name} | {close or '取得できず'} | {f(r.chg, '{:+.2f}%') or '取得できず'} | {src} |")
         lines += ["", "TOPIX・東証グロース250の指数そのものは無料のデータに無いため、連動ETFの騰落率を載せています"
                   "（指数との差は通常0.1%程度）。終値の水準は別の手段で確認してください。", ""]
